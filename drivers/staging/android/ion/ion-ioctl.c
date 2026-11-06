@@ -68,7 +68,8 @@ long ion_legacy_cache_ioctl(unsigned int cmd, ion_user_handle_t handle,
 {
 	struct dma_buf *dmabuf;
 	enum dma_data_direction direction;
-	int buffer_fd = fd >= 0 ? fd : handle;
+	/* legacy clients put the dma-buf fd in handle and leave fd at 0 */
+	int buffer_fd = fd > 0 ? fd : handle;
 	int ret;
 
 	switch (cmd) {
@@ -100,6 +101,24 @@ long ion_legacy_cache_ioctl(unsigned int cmd, ion_user_handle_t handle,
 		ret = dma_buf_end_cpu_access_partial(dmabuf, direction, offset,
 						     length);
 out:
+	dma_buf_put(dmabuf);
+	return ret;
+}
+
+static long ion_legacy_sync_ioctl(const struct ion_fd_data *fd_data)
+{
+	struct dma_buf *dmabuf;
+	int buffer_fd = fd_data->fd > 0 ? fd_data->fd : fd_data->handle;
+	int ret;
+
+	dmabuf = dma_buf_get(buffer_fd);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+	if (!ret)
+		ret = dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+
 	dma_buf_put(dmabuf);
 	return ret;
 }
@@ -243,6 +262,9 @@ long ion_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 	case ION_IOC_IMPORT:
 		data.fd.handle = data.fd.fd;
+		break;
+	case ION_IOC_SYNC:
+		ret = ion_legacy_sync_ioctl(&data.fd);
 		break;
 #endif
 	default:

@@ -138,6 +138,14 @@ struct ion_flush_data {
  */
 #define ION_IOC_IMPORT		_IOWR(ION_IOC_MAGIC, 5, struct ion_fd_data)
 
+/**
+ * DOC: ION_IOC_SYNC - sync (clean + invalidate) the whole buffer
+ *
+ * Takes an ion_fd_data struct. Pre-4.12 clients keep the dma-buf fd in the
+ * handle field and leave fd empty, so fd is used only when it is set.
+ */
+#define ION_IOC_SYNC		_IOWR(ION_IOC_MAGIC, 7, struct ion_fd_data)
+
 #define ION_IOC_CUSTOM		_IOWR(ION_IOC_MAGIC, 6, struct ion_custom_data)
 
 long ion_legacy_cache_ioctl(unsigned int cmd, ion_user_handle_t handle,
