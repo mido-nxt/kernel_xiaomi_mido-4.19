@@ -34,7 +34,7 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
     echo "Clang toolchain already exists, skipping..."
   else
     mkdir -p clang && cd clang
-    curl -LO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+    curl -LO --connect-timeout 30 --max-time 300 "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
     chmod a+x antman
     ./antman -S
     ./antman --patch=glibc
@@ -113,18 +113,42 @@ export KBUILD_BUILD_HOST=MiniBox
 export KBUILD_COMPILER_STRING="$CLANG_PATH/clang"
 export CFLAGS_EXTRA="-DBUILD_DATE=$BUILD_DATE"
 
+# Fail early with a clear message if out/ is reused but the toolchain is gone
+if [ ! -x "$CLANG_PATH/bin/clang" ]; then
+  echo "!! $CLANG_PATH/bin/clang not found. Delete 'out' once so the setup stage can fetch the toolchains."
+  exit 1
+fi
+
 # Use ccache if available for faster rebuilds
 if command -v ccache &>/dev/null; then
   echo "==> ccache detected, enabling compiler cache"
+  # Hash the compiler by content, not by mtime. With the default
+  # (compiler_check=mtime) every toolchain re-sync (antman -S, fresh clone)
+  # changes the mtime and throws the whole cache away.
+  export CCACHE_COMPILERCHECK=content
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-15G}"
+  ccache -z >/dev/null
   CC_CMD="ccache clang"
 else
   CC_CMD="clang"
 fi
 
-# defconfig hanya perlu dijalankan sekali (saat out/ belum ada).
-# Kalau out/ sudah ada, make akan otomatis melakukan incremental build
-# berdasarkan .config yang sudah tersimpan di dalamnya.
-if [ "$SKIP_SETUP" -eq 0 ]; then
+# The defconfig + fragments are applied when out/ is new, and again whenever
+# one of the config files is newer than out/.config. This keeps out/ (and its
+# objects) when you edit the defconfig/fragments, so there is no need to
+# rm -rf out just to pick up a config change. Otherwise only KernelSU is toggled.
+APPLY_DEFCONFIG=0
+if [ ! -f out/.config ]; then
+  APPLY_DEFCONFIG=1
+elif [ -n "$(find arch/arm64/configs/vendor/msm8953-perf_defconfig \
+        arch/arm64/configs/vendor/mi8953.config \
+        arch/arm64/configs/vendor/ksu.config \
+        -newer out/.config 2>/dev/null)" ]; then
+  echo "==> config files changed since the last build, re-applying defconfig (keeping out/)"
+  APPLY_DEFCONFIG=1
+fi
+
+if [ "$APPLY_DEFCONFIG" -eq 1 ]; then
   if [ "$BUILD_KSU" -eq 1 ]; then
     make O=out ARCH=arm64 CC="$CC_CMD" LLVM=1 LLVM_IAS=1 vendor/msm8953-perf_defconfig vendor/mi8953.config vendor/ksu.config
   else
@@ -136,14 +160,22 @@ else
     make O=out ARCH=arm64 CC="$CC_CMD" LLVM=1 LLVM_IAS=1 vendor/ksu.config
   else
     ./scripts/config --file out/.config --disable CONFIG_KSU
-    make O=out ARCH=arm64 CC="$CC_CMD" LLVM=1 LLVM_IAS=1 olddefconfig
   fi
 fi
+
+# Always settle the config non-interactively, so the real build never stops
+# at a "(NEW)" Kconfig prompt.
+make O=out ARCH=arm64 CC="$CC_CMD" LLVM=1 LLVM_IAS=1 olddefconfig
 
 make -j"$(nproc --all)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CC_CMD" \
   CLANG_TRIPLE="$CLANG_PATH/aarch64-linux-gnu-" \
   CROSS_COMPILE="$GCC64_PATH/bin/aarch64-elf-" \
   CROSS_COMPILE_ARM32="$GCC32_PATH/bin/arm-eabi-"
+
+if command -v ccache &>/dev/null; then
+  echo "==> ccache stats for this build:"
+  ccache -s
+fi
 
 # ===== Clone AnyKernel3 =====
 echo "==> Packaging with AnyKernel3"
@@ -166,12 +198,12 @@ echo "==> Done. Flashable zip is in $KERNEL_DIR/${ZIP_NAME}"
 echo "==> Uploading ${ZIP_NAME} to Gofile..."
 
 # Ambil server upload terbaik yang direkomendasikan Gofile
-GOFILE_SERVER="$(curl -s https://api.gofile.io/servers | grep -o '"name":"[a-zA-Z0-9]*"' | head -n1 | cut -d'"' -f4)"
+GOFILE_SERVER="$(curl -s --connect-timeout 15 --max-time 60 https://api.gofile.io/servers | grep -o '"name":"[a-zA-Z0-9]*"' | head -n1 | cut -d'"' -f4)"
 
 if [ -z "$GOFILE_SERVER" ]; then
   echo "!! Failed to retrieve Gofile server; upload cancelled."
 else
-  UPLOAD_RESPONSE="$(curl -s -F "file=@${ZIP_NAME}" "https://${GOFILE_SERVER}.gofile.io/uploadFile")"
+  UPLOAD_RESPONSE="$(curl -s --connect-timeout 15 --max-time 1800 -F "file=@${ZIP_NAME}" "https://${GOFILE_SERVER}.gofile.io/uploadFile")"
   echo "$UPLOAD_RESPONSE"
 
   DOWNLOAD_PAGE="$(echo "$UPLOAD_RESPONSE" | grep -o '"downloadPage":"[^"]*"' | cut -d'"' -f4 | sed 's/\\\//\//g')"
