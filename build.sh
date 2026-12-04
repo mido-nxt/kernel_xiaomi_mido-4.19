@@ -1,16 +1,104 @@
 #!/usr/bin/env bash
 # ============================================================
-# Start kernel build script
+# Start kernel build script (with build log + error.log)
 # ============================================================
-set -e
+set -eE
 
 # ----- Config: adjust these to match your setup -----
 KERNEL_DIR="$(pwd)"          # assumes this script runs from inside the kernel source tree
 
+# ===== 📝 Logging =====
+# out/build-<timestamp>.log : full output of this run
+# out/error.log             : created only when the script fails
+#
+# IMPORTANT: remember whether out/ existed BEFORE we create it for the logs,
+# because "out/ exists" is what decides whether the setup stage is skipped.
+if [ -d "$KERNEL_DIR/out" ]; then
+  OUT_EXISTED=1
+else
+  OUT_EXISTED=0
+fi
+
+LOG_DIR="$KERNEL_DIR/out"
+mkdir -p "$LOG_DIR"
+RUN_ID="$(date '+%Y%m%d-%H%M%S')"
+BUILD_LOG="$LOG_DIR/build-${RUN_ID}.log"
+ERROR_LOG="$LOG_DIR/error.log"
+rm -f "$ERROR_LOG"
+
+# Send everything (stdout + stderr) to the terminal AND the log file
+exec > >(tee -a "$BUILD_LOG") 2>&1
+
+STAGE="init"          # init | setup | config | build | package | upload
+FAILED_LINE=""
+FAILED_CMD=""
+
+# Remember where the failure happened (runs on every failing command)
+trap 'FAILED_LINE=$LINENO; FAILED_CMD=$BASH_COMMAND' ERR
+
+on_exit() {
+  local rc=$?
+  trap - ERR EXIT
+  set +e
+
+  # Success, or the user pressed Ctrl-C: nothing to report
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 130 ]; then
+    return 0
+  fi
+
+  sleep 1   # let tee flush the last lines into the log
+
+  {
+    echo "============================================================"
+    echo " BUILD FAILED"
+    echo "============================================================"
+    echo "Time        : $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Exit code   : $rc"
+    echo "Stage       : $STAGE"
+    echo "Script line : ${FAILED_LINE:-unknown}"
+    echo "Command     : ${FAILED_CMD:-unknown}"
+    echo "Full log    : $BUILD_LOG"
+    if [ "$rc" -eq 137 ]; then
+      echo "Hint        : exit 137 = process killed (likely out of memory). Try a lower -j."
+    fi
+    echo
+
+    echo "---------- Matched error lines (with context) ----------"
+    grep -nE -B3 -A6 \
+      'error:|fatal error|undefined reference|ld(\.lld)?: error|No rule to make target|\*\*\*|Killed|Segmentation fault|Permission denied|command not found' \
+      "$BUILD_LOG" | head -n 300
+    echo
+
+    echo "---------- Last 80 lines of the build log ----------"
+    tail -n 80 "$BUILD_LOG"
+    echo
+  } > "$ERROR_LOG" 2>&1
+
+  # With -jN the real error is often buried by other parallel jobs.
+  # Re-run single-threaded: make resumes from the failed target, so this is
+  # quick and the real error lands at the bottom.
+  if [ "$STAGE" = "build" ] && [ "${#MAKE_ARGS[@]}" -gt 0 ]; then
+    {
+      echo "---------- make -j1 re-run (clean error output) ----------"
+      make -j1 "${MAKE_ARGS[@]}" 2>&1 | tail -n 80
+    } >> "$ERROR_LOG" 2>&1
+  fi
+
+  cp -f "$ERROR_LOG" "$LOG_DIR/error-${RUN_ID}.log"
+
+  echo
+  echo "!! Build failed (exit $rc, stage: $STAGE)."
+  echo "!! Error report : $ERROR_LOG"
+  echo "!! Full log     : $BUILD_LOG"
+}
+trap on_exit EXIT
+
+MAKE_ARGS=()
+
 # If the "out" folder already exists, assume the toolchain and setup have already been configured.
 # previously performed -> skip all setup steps and build directly
 # (incremental build, out/not deleted so that the build is faster).
-if [ -d "$KERNEL_DIR/out" ]; then
+if [ "$OUT_EXISTED" -eq 1 ]; then
   SKIP_SETUP=1
   echo "==> 'out' folder detected, skipping setup stage (timezone/deps/toolchain/KernelSU-Next)"
 else
@@ -18,10 +106,13 @@ else
 fi
 
 if [ "$SKIP_SETUP" -eq 0 ]; then
+  STAGE="setup"
+
   # ===== ⏰ Prepare timezone =====
-  echo "==> Setting timezone to Asia/Delhi"
+  # NOTE: "Asia/Delhi" does not exist in tzdata; the India zone is Asia/Kolkata.
+  echo "==> Setting timezone to Asia/Kolkata"
   sudo rm -f /etc/localtime
-  sudo ln -s /usr/share/zoneinfo/Asia/Delhi /etc/localtime
+  sudo ln -s /usr/share/zoneinfo/Asia/Kolkata /etc/localtime
 
   # ===== 📦 Install Dependencies =====
   echo "==> Installing dependencies"
@@ -62,13 +153,13 @@ export XZ_OPT="-T0"
 
 # ===== ⚙️ Setup Environment =====
 echo "==> Setting up environment variables"
-export BUILD_TIME="$(TZ=Asia/Jakarta date '+%d%m%Y-%H%M')"
+export BUILD_TIME="$(TZ=Asia/Kolkata date '+%d%m%Y-%H%M')"
 export CLANG_PATH="$KERNEL_DIR/clang"
 export GCC64_PATH="$KERNEL_DIR/gcc64"
 export GCC32_PATH="$KERNEL_DIR/gcc32"
 
 # ===== 📅 Set BUILD DATE =====
-export BUILD_DATE="\"$(TZ=Asia/Delhi date '+%b %d %Y')\""
+export BUILD_DATE="\"$(TZ=Asia/Kolkata date '+%b %d %Y')\""
 
 # ===== 🤖 KernelSU Selection =====
 BUILD_KSU=0
@@ -137,6 +228,7 @@ fi
 # one of the config files is newer than out/.config. This keeps out/ (and its
 # objects) when you edit the defconfig/fragments, so there is no need to
 # rm -rf out just to pick up a config change. Otherwise only KernelSU is toggled.
+STAGE="config"
 APPLY_DEFCONFIG=0
 if [ ! -f out/.config ]; then
   APPLY_DEFCONFIG=1
@@ -167,10 +259,16 @@ fi
 # at a "(NEW)" Kconfig prompt.
 make O=out ARCH=arm64 CC="$CC_CMD" LLVM=1 LLVM_IAS=1 olddefconfig
 
-make -j"$(nproc --all)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CC_CMD" \
-  CLANG_TRIPLE="$CLANG_PATH/aarch64-linux-gnu-" \
-  CROSS_COMPILE="$GCC64_PATH/bin/aarch64-elf-" \
+# Shared make arguments (also reused by the -j1 re-run in the error handler)
+MAKE_ARGS=(
+  O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CC="$CC_CMD"
+  CLANG_TRIPLE="$CLANG_PATH/aarch64-linux-gnu-"
+  CROSS_COMPILE="$GCC64_PATH/bin/aarch64-elf-"
   CROSS_COMPILE_ARM32="$GCC32_PATH/bin/arm-eabi-"
+)
+
+STAGE="build"
+make -j"$(nproc --all)" "${MAKE_ARGS[@]}"
 
 if command -v ccache &>/dev/null; then
   echo "==> ccache stats for this build:"
@@ -178,6 +276,7 @@ if command -v ccache &>/dev/null; then
 fi
 
 # ===== Clone AnyKernel3 =====
+STAGE="package"
 echo "==> Packaging with AnyKernel3"
 if [ -d "$KERNEL_DIR/AnyKernel" ]; then
   echo "AnyKernel folder already exists, updating..."
@@ -194,10 +293,11 @@ cd "$KERNEL_DIR"
 
 echo "==> Done. Flashable zip is in $KERNEL_DIR/${ZIP_NAME}"
 
-# ===== ☁️ Upload ke Gofile (tanpa login/token) =====
+# ===== ☁️ Upload to Gofile (no login/token) =====
+STAGE="upload"
 echo "==> Uploading ${ZIP_NAME} to Gofile..."
 
-# Ambil server upload terbaik yang direkomendasikan Gofile
+# Get the best upload server recommended by Gofile
 GOFILE_SERVER="$(curl -s --connect-timeout 15 --max-time 60 https://api.gofile.io/servers | grep -o '"name":"[a-zA-Z0-9]*"' | head -n1 | cut -d'"' -f4)"
 
 if [ -z "$GOFILE_SERVER" ]; then
@@ -214,3 +314,5 @@ else
     echo "!! Upload failed or the Gofile response format has changed; check UPLOAD_RESPONSE above."
   fi
 fi
+
+echo "==> Full build log: $BUILD_LOG"
