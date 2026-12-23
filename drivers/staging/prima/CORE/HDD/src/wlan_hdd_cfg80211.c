@@ -4771,7 +4771,7 @@ static int __wlan_hdd_cfg80211_extscan_get_valid_channels(struct wiphy *wiphy,
     tWifiBand wifiBand;
     eHalStatus status;
     struct sk_buff *replySkb;
-    tANI_U8 i,j,k;
+    tANI_U8 i;
     int ret,len = 0;;
 
     ENTER();
@@ -4842,24 +4842,20 @@ static int __wlan_hdd_cfg80211_extscan_get_valid_channels(struct wiphy *wiphy,
 
     num_channels = VOS_MIN(num_channels, maxChannels);
     num_chan_new = num_channels;
-    /* remove the indoor only channels if iface is SAP */
-    if (WLAN_HDD_SOFTAP == pAdapter->device_mode)
-    {
+    /* Only advertise channels on which hostapd can initiate a BSS. */
+    if (WLAN_HDD_SOFTAP == pAdapter->device_mode) {
         num_chan_new = 0;
-        for (i = 0; i < num_channels; i++)
-            for (j = 0; j < HDD_NUM_NL80211_BANDS; j++) {
-                if (wiphy->bands[j] == NULL)
-                    continue;
-                for (k = 0; k < wiphy->bands[j]->n_channels; k++) {
-                    if ((chan_list[i] ==
-                                wiphy->bands[j]->channels[k].center_freq) &&
-                            (!(wiphy->bands[j]->channels[k].flags &
-                               IEEE80211_CHAN_INDOOR_ONLY))) {
-                        chan_list[num_chan_new] = chan_list[i];
-                        num_chan_new++;
-                    }
-                }
-            }
+        for (i = 0; i < num_channels; i++) {
+            struct ieee80211_channel *chan;
+
+            chan = ieee80211_get_channel(wiphy, chan_list[i]);
+            if (!chan || (chan->flags & (IEEE80211_CHAN_DISABLED |
+                                         IEEE80211_CHAN_NO_IR |
+                                         IEEE80211_CHAN_RADAR |
+                                         IEEE80211_CHAN_INDOOR_ONLY)))
+                continue;
+            chan_list[num_chan_new++] = chan_list[i];
+        }
     }
 
     hddLog(LOG1, FL("Number of channels: %d"), num_chan_new);
@@ -20099,7 +20095,7 @@ wlan_hdd_extauth_cache_pmkid(hdd_adapter_t *adapter,
     tPmkidCacheInfo pmk_cache;
     VOS_STATUS result;
 
-    if (params->pmkid) {
+    if (!params->status && params->pmkid) {
             vos_mem_zero(&pmk_cache, sizeof(pmk_cache));
             vos_mem_copy(pmk_cache.BSSID, params->bssid,
                         VOS_MAC_ADDR_SIZE);
