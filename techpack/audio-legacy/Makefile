@@ -1,18 +1,12 @@
-# auto-detect subdirs
-ifeq ($(CONFIG_ARCH_SDM450), y)
-include $(srctree)/techpack/audio-legacy/config/sdm450auto.conf
-export
+# Export only the audio options to sub-makes. A bare export expands Kbuild
+# compression commands for every recipe, including ordinary object files.
+ifneq ($(filter y,$(CONFIG_ARCH_SDM450) $(CONFIG_ARCH_MSM8953) $(CONFIG_ARCH_MSM8937)),)
+audio_config := $(srctree)/techpack/audio-legacy/config/sdm450auto.conf
+include $(audio_config)
+export USERINCLUDE $(shell sed -n 's/^\(CONFIG_[A-Za-z0-9_]*\)=.*/\1/p' $(audio_config))
 endif
 ifeq ($(CONFIG_ARCH_SDM660), y)
 include $(srctree)/techpack/audio-legacy/config/sdm660auto.conf
-endif
-ifeq ($(CONFIG_ARCH_MSM8953), y)
-include $(srctree)/techpack/audio-legacy/config/sdm450auto.conf
-export
-endif
-ifeq ($(CONFIG_ARCH_MSM8937), y)
-include $(srctree)/techpack/audio-legacy/config/sdm450auto.conf
-export
 endif
 
 # Use USERINCLUDE when you must reference the UAPI directories only.
