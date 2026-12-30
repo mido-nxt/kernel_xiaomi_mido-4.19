@@ -70,6 +70,8 @@ struct aw2013_led {
 	int id;
 	bool poweron;
 	bool charger_connected;
+	bool userspace_enabled;
+	bool userspace_requested;
 	bool blink_requested;
 };
 
@@ -259,6 +261,13 @@ static void aw2013_apply_brightness_locked(struct aw2013_led *led,
 	}
 }
 
+static bool aw2013_force_charger(struct aw2013_led *led)
+{
+	return led->id == AW2013_CHARGER_LED_ID &&
+	       led->pdata->led->charger_connected &&
+	       !(led->userspace_enabled && led->userspace_requested);
+}
+
 static void aw2013_brightness_work(struct work_struct *work)
 {
 	struct aw2013_led *led = container_of(work, struct aw2013_led,
@@ -266,12 +275,12 @@ static void aw2013_brightness_work(struct work_struct *work)
 	enum led_brightness brightness;
 
 	mutex_lock(&led->pdata->led->lock);
+	led->userspace_requested = true;
 	led->blink_requested = false;
 	if (led->cdev.brightness > led->cdev.max_brightness)
 		led->cdev.brightness = led->cdev.max_brightness;
 	brightness = led->cdev.brightness;
-	if (led->id == AW2013_CHARGER_LED_ID &&
-	    led->pdata->led->charger_connected)
+	if (aw2013_force_charger(led))
 		brightness = led->cdev.max_brightness;
 	aw2013_apply_brightness_locked(led, brightness);
 
@@ -284,8 +293,7 @@ static void aw2013_led_blink_set(struct aw2013_led *led, unsigned long blinking)
 
 	led->blink_requested = !!blinking;
 	led->cdev.brightness = blinking ? led->cdev.max_brightness : 0;
-	if (led->id == AW2013_CHARGER_LED_ID &&
-	    led->pdata->led->charger_connected) {
+	if (aw2013_force_charger(led)) {
 		aw2013_apply_brightness_locked(led, led->cdev.max_brightness);
 		return;
 	}
@@ -333,12 +341,46 @@ static void aw2013_led_blink_set(struct aw2013_led *led, unsigned long blinking)
 	}
 }
 
+static void aw2013_refresh_charger_locked(struct aw2013_led *led)
+{
+	if (aw2013_force_charger(led))
+		aw2013_apply_brightness_locked(led, led->cdev.max_brightness);
+	else if (led->blink_requested)
+		aw2013_led_blink_set(led, 1);
+	else
+		aw2013_apply_brightness_locked(led, led->cdev.brightness);
+}
+
+static ssize_t userspace_control_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct aw2013_led *led = container_of(cdev, struct aw2013_led, cdev);
+	struct aw2013_led *chip = led->pdata->led;
+	bool enabled, forced;
+	int ret;
+
+	ret = kstrtobool(buf, &enabled);
+	if (ret)
+		return ret;
+
+	mutex_lock(&chip->lock);
+	forced = aw2013_force_charger(led);
+	led->userspace_enabled = enabled;
+	if (!enabled)
+		led->userspace_requested = false;
+	if (forced != aw2013_force_charger(led))
+		aw2013_refresh_charger_locked(led);
+	mutex_unlock(&chip->lock);
+
+	return count;
+}
+
 static void aw2013_charger_work(struct work_struct *work)
 {
 	struct aw2013_led *led_array = container_of(work, struct aw2013_led,
 						    charger_work);
-	struct aw2013_led *charger_led = NULL;
-	enum led_brightness brightness;
 	int i, supplied;
 
 	supplied = power_supply_is_system_supplied();
@@ -354,22 +396,13 @@ static void aw2013_charger_work(struct work_struct *work)
 
 	led_array->charger_connected = !!supplied;
 	for (i = 0; i < led_array->num_leds; i++) {
-		if (led_array[i].id == AW2013_CHARGER_LED_ID) {
-			charger_led = &led_array[i];
-			break;
-		}
-	}
+		struct aw2013_led *led = &led_array[i];
 
-	if (charger_led) {
-		if (led_array->charger_connected) {
-			brightness = charger_led->cdev.max_brightness;
-		} else if (charger_led->blink_requested) {
-			aw2013_led_blink_set(charger_led, 1);
-			goto unlock;
-		} else {
-			brightness = charger_led->cdev.brightness;
-		}
-		aw2013_apply_brightness_locked(charger_led, brightness);
+		if (led->id != AW2013_CHARGER_LED_ID)
+			continue;
+		if (!(led->userspace_enabled && led->userspace_requested))
+			aw2013_refresh_charger_locked(led);
+		break;
 	}
 
 unlock:
@@ -411,6 +444,7 @@ static ssize_t aw2013_store_blink(struct device *dev,
 	if (ret)
 		return ret;
 	mutex_lock(&led->pdata->led->lock);
+	led->userspace_requested = true;
 	aw2013_led_blink_set(led, blinking);
 	mutex_unlock(&led->pdata->led->lock);
 
@@ -451,21 +485,38 @@ static ssize_t aw2013_led_time_store(struct device *dev,
 				MAX_FALL_TIME_MS : fall_time_ms;
 	led->pdata->off_time_ms = (off_time_ms > MAX_OFF_TIME_MS) ?
 				MAX_OFF_TIME_MS : off_time_ms;
+	led->userspace_requested = true;
 	aw2013_led_blink_set(led, 1);
 	mutex_unlock(&led->pdata->led->lock);
 	return len;
 }
 
+static DEVICE_ATTR_WO(userspace_control);
 static DEVICE_ATTR(blink, 0664, NULL, aw2013_store_blink);
 static DEVICE_ATTR(led_time, 0664, aw2013_led_time_show, aw2013_led_time_store);
 
 static struct attribute *aw2013_led_attributes[] = {
+	&dev_attr_userspace_control.attr,
 	&dev_attr_blink.attr,
 	&dev_attr_led_time.attr,
 	NULL,
 };
 
+static umode_t aw2013_attr_visible(struct kobject *kobj, struct attribute *attr,
+				   int index)
+{
+	struct led_classdev *cdev = dev_get_drvdata(kobj_to_dev(kobj));
+	struct aw2013_led *led = container_of(cdev, struct aw2013_led, cdev);
+
+	if (attr == &dev_attr_userspace_control.attr &&
+	    led->id != AW2013_CHARGER_LED_ID)
+		return 0;
+
+	return attr->mode;
+}
+
 static struct attribute_group aw2013_led_attr_group = {
+	.is_visible = aw2013_attr_visible,
 	.attrs = aw2013_led_attributes
 };
 
