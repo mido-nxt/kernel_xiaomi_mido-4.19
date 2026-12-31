@@ -71,7 +71,20 @@
 		qcom,active-only;
 	};
 
+	gpu_opp_table: gpu-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-133330000 { opp-hz = /bits/ 64 <133330000>; };
+		opp-216000000 { opp-hz = /bits/ 64 <216000000>; };
+		opp-320000000 { opp-hz = /bits/ 64 <320000000>; };
+		opp-400000000 { opp-hz = /bits/ 64 <400000000>; };
+		opp-510000000 { opp-hz = /bits/ 64 <510000000>; };
+		opp-560000000 { opp-hz = /bits/ 64 <560000000>; };
+		opp-650000000 { opp-hz = /bits/ 64 <650000000>; };
+	};
+
 	msm_gpu: qcom,kgsl-3d0@1c00000 {
+		operating-points-v2 = <&gpu_opp_table>;
 		label = "kgsl-3d0";
 		compatible = "qcom,kgsl-3d0", "qcom,kgsl-3d";
 		status = "ok";
